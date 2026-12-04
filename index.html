@@ -1,0 +1,359 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover, user-scalable=no">
+<meta name="theme-color" content="#000000">
+<title>Fog Writer</title>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link href="https://fonts.googleapis.com/css2?family=Fraunces:ital,opsz,wght@1,9..144,300;1,9..144,500&family=Manrope:wght@400;600&display=swap" rel="stylesheet">
+<style>
+  :root {
+    --blossom: #F4A3BC;
+    --blossom-deep: #E8879F;
+    --frost: #F3F6F8;
+    --veil: rgba(0, 0, 0, 0.55);
+    --glass: rgba(255, 255, 255, 0.16);
+    --glass-edge: rgba(255, 255, 255, 0.35);
+    --rec: #FF3B5C;
+  }
+  * { box-sizing: border-box; margin: 0; padding: 0; -webkit-tap-highlight-color: transparent; }
+  html, body { height: 100%; background: #000; overflow: hidden; }
+  body { font-family: "Manrope", system-ui, sans-serif; color: var(--frost); touch-action: none; }
+
+  /* Live camera + drawing surface */
+  #cam { position: fixed; inset: 0; width: 100%; height: 100%; object-fit: cover; }
+  #cam.mirror { transform: scaleX(-1); }
+  #stage { position: fixed; inset: 0; width: 100%; height: 100%; display: none; }
+
+  /* Front page */
+  #intro {
+    position: fixed; inset: 0; background: var(--veil);
+    display: flex; flex-direction: column; justify-content: flex-end;
+    padding: 0 28px calc(32px + env(safe-area-inset-bottom));
+  }
+  #intro h1 {
+    font-family: "Fraunces", Georgia, serif; font-style: italic; font-weight: 300;
+    font-size: clamp(2.8rem, 11vw, 5.5rem); line-height: 0.95; letter-spacing: -0.02em;
+    max-width: 9ch; margin-bottom: 14px;
+  }
+  #intro p { font-size: 1rem; line-height: 1.5; max-width: 34ch; opacity: 0.85; margin-bottom: 36px; }
+  #startBtn {
+    align-self: flex-start;
+    background: var(--blossom); color: #fff; border: 0; border-radius: 999px;
+    font: 600 1.15rem/1 "Manrope", sans-serif; padding: 18px 46px;
+    text-shadow: 0 1px 2px rgba(120, 30, 60, 0.45);
+    box-shadow: 0 8px 30px rgba(244, 163, 188, 0.45);
+    cursor: pointer; transition: transform .15s, background .15s;
+  }
+  #startBtn:active { transform: scale(0.96); background: var(--blossom-deep); }
+  #startBtn:focus-visible, .ctl:focus-visible, .sheet button:focus-visible { outline: 3px solid #fff; outline-offset: 3px; }
+  #intro .err { color: #ffd0dc; margin-top: 16px; font-size: .95rem; display: none; }
+
+  /* Status hint */
+  #hint {
+    position: fixed; top: calc(16px + env(safe-area-inset-top)); left: 50%; transform: translateX(-50%);
+    background: rgba(0,0,0,.45); backdrop-filter: blur(8px); -webkit-backdrop-filter: blur(8px);
+    padding: 10px 18px; border-radius: 999px; font-size: .9rem; white-space: nowrap; display: none;
+  }
+  #timer { color: var(--rec); font-weight: 600; margin-left: 6px; }
+
+  /* Controls */
+  #controls {
+    position: fixed; left: 0; right: 0; bottom: 0; display: none;
+    justify-content: space-around; align-items: center;
+    padding: 18px 20px calc(22px + env(safe-area-inset-bottom));
+    background: linear-gradient(to top, rgba(0,0,0,.5), transparent);
+  }
+  .ctl {
+    width: 54px; height: 54px; border-radius: 50%; border: 1px solid var(--glass-edge);
+    background: var(--glass); backdrop-filter: blur(10px); -webkit-backdrop-filter: blur(10px);
+    color: #fff; display: grid; place-items: center; cursor: pointer;
+  }
+  .ctl svg { width: 24px; height: 24px; }
+  #shutter { width: 76px; height: 76px; background: rgba(255,255,255,.9); border: 4px solid rgba(255,255,255,.5); background-clip: padding-box; }
+  #shutter:active { transform: scale(.94); }
+  #recBtn .dot { width: 22px; height: 22px; border-radius: 50%; background: var(--rec); transition: border-radius .2s, width .2s, height .2s; }
+  #recBtn.on .dot { border-radius: 5px; width: 18px; height: 18px; }
+
+  /* Preview sheet */
+  #sheet {
+    position: fixed; inset: 0; background: rgba(0,0,0,.85); display: none;
+    flex-direction: column; align-items: center; justify-content: center; gap: 20px; padding: 24px;
+  }
+  #sheet .media { max-width: 100%; max-height: 68vh; border-radius: 18px; }
+  .sheet { display: flex; gap: 12px; }
+  .sheet button { border: 0; border-radius: 999px; padding: 14px 28px; font: 600 1rem "Manrope", sans-serif; cursor: pointer; }
+  #saveBtn { background: var(--blossom); color: #fff; text-shadow: 0 1px 2px rgba(120,30,60,.45); }
+  #closeBtn { background: rgba(255,255,255,.15); color: #fff; }
+
+  #flash { position: fixed; inset: 0; background: #fff; opacity: 0; pointer-events: none; transition: opacity .25s; }
+  @media (prefers-reduced-motion: reduce) { * { transition: none !important; } }
+</style>
+</head>
+<body>
+
+<video id="cam" class="mirror" autoplay playsinline muted></video>
+<canvas id="stage"></canvas>
+
+<section id="intro">
+  <h1>Write on the fog</h1>
+  <p>Point your index finger at the camera and trace letters in the air. Lift your finger by curling it in.</p>
+  <button id="startBtn">Start</button>
+  <div class="err" id="camErr"></div>
+</section>
+
+<div id="hint"><span id="hintText">Loading hand tracking…</span><span id="timer"></span></div>
+
+<nav id="controls">
+  <button class="ctl" id="clearBtn" aria-label="Fog the screen again">
+    <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"><path d="M4 9h11a3 3 0 1 0-3-3"/><path d="M3 13h16a3 3 0 1 1-3 3"/><path d="M5 17h7"/></svg>
+  </button>
+  <button class="ctl" id="recBtn" aria-label="Record video"><span class="dot"></span></button>
+  <button class="ctl" id="shutter" aria-label="Take photo"></button>
+  <button class="ctl" id="flipBtn" aria-label="Switch camera">
+    <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M20 7h-3l-2-3H9L7 7H4a1 1 0 0 0-1 1v11a1 1 0 0 0 1 1h16a1 1 0 0 0 1-1V8a1 1 0 0 0-1-1z"/><path d="M9 13a3 3 0 0 1 5.2-2"/><path d="M15 13a3 3 0 0 1-5.2 2"/><path d="M14.5 9v2h-2M9.5 17v-2h2"/></svg>
+  </button>
+  <button class="ctl" id="homeBtn" aria-label="Back to start">
+    <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"><path d="M6 6l12 12M18 6L6 18"/></svg>
+  </button>
+</nav>
+
+<section id="sheet" role="dialog" aria-label="Preview">
+  <div id="mediaBox"></div>
+  <div class="sheet">
+    <button id="saveBtn">Save to device</button>
+    <button id="closeBtn">Close</button>
+  </div>
+</section>
+
+<div id="flash"></div>
+
+<script type="module">
+import { FilesetResolver, HandLandmarker } from "https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.14/vision_bundle.mjs";
+
+const $ = id => document.getElementById(id);
+const video = $("cam"), stage = $("stage"), ctx = stage.getContext("2d");
+
+// Off-screen layers
+const mask = document.createElement("canvas");   // where the fog is (low-res = soft edges)
+const mctx = mask.getContext("2d");
+const tiny = document.createElement("canvas");   // tiny copy of the camera = cheap blur
+const tctx = tiny.getContext("2d");
+const fog = document.createElement("canvas");    // the finished fog layer
+const fctx = fog.getContext("2d");
+
+let facing = "user", stream = null, running = false, hands = null;
+let W = 0, H = 0, DPR = Math.min(window.devicePixelRatio || 1, 2);
+let last = null, smooth = null, touchDown = false;
+const MASK_SCALE = 0.25, BRUSH = 26, REFOG = 0.0025;
+
+/* ---------- Camera ---------- */
+async function startCamera() {
+  if (stream) stream.getTracks().forEach(t => t.stop());
+  try {
+    stream = await navigator.mediaDevices.getUserMedia({
+      video: { facingMode: facing, width: { ideal: 1280 }, height: { ideal: 720 } }, audio: false
+    });
+    video.srcObject = stream;
+    video.classList.toggle("mirror", facing === "user");
+    await video.play();
+  } catch (e) {
+    const err = $("camErr");
+    err.style.display = "block";
+    err.textContent = "Camera is blocked. Allow camera access in your browser settings, then reload the page.";
+  }
+}
+startCamera();
+
+/* ---------- Sizing ---------- */
+function resize() {
+  W = Math.round(innerWidth * DPR); H = Math.round(innerHeight * DPR);
+  stage.width = fog.width = W; stage.height = fog.height = H;
+  mask.width = Math.round(W * MASK_SCALE); mask.height = Math.round(H * MASK_SCALE);
+  tiny.width = Math.max(32, Math.round(W / 24)); tiny.height = Math.max(32, Math.round(H / 24));
+  refog();
+}
+function refog() { mctx.globalCompositeOperation = "source-over"; mctx.fillStyle = "#000"; mctx.fillRect(0, 0, mask.width, mask.height); }
+addEventListener("resize", resize);
+
+// "cover" fit of video into screen
+function fit() {
+  const vw = video.videoWidth || 1280, vh = video.videoHeight || 720;
+  const s = Math.max(W / vw, H / vh), dw = vw * s, dh = vh * s;
+  return { dx: (W - dw) / 2, dy: (H - dh) / 2, dw, dh };
+}
+function drawVideo(c, w, h) {
+  const f = fit(), k = w / W;
+  c.save();
+  if (facing === "user") { c.translate(w, 0); c.scale(-1, 1); }
+  c.drawImage(video, f.dx * k, f.dy * k, f.dw * k, f.dh * k);
+  c.restore();
+}
+
+/* ---------- Wiping the fog ---------- */
+function wipe(x, y) {               // x,y in stage pixels
+  const p = { x: x * MASK_SCALE, y: y * MASK_SCALE };
+  mctx.globalCompositeOperation = "destination-out";
+  mctx.lineCap = mctx.lineJoin = "round";
+  mctx.lineWidth = BRUSH * DPR * MASK_SCALE;
+  mctx.strokeStyle = "rgba(0,0,0,0.9)";
+  mctx.beginPath();
+  mctx.moveTo((last || p).x, (last || p).y);
+  mctx.lineTo(p.x, p.y);
+  mctx.stroke();
+  last = p;
+}
+
+/* ---------- Hand tracking ---------- */
+async function loadHands() {
+  const vision = await FilesetResolver.forVisionTasks("https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.14/wasm");
+  const opts = d => ({
+    baseOptions: { modelAssetPath: "https://storage.googleapis.com/mediapipe-models/hand_landmarker/hand_landmarker/float16/1/hand_landmarker.task", delegate: d },
+    runningMode: "VIDEO", numHands: 1
+  });
+  try { hands = await HandLandmarker.createFromOptions(vision, opts("GPU")); }
+  catch { hands = await HandLandmarker.createFromOptions(vision, opts("CPU")); }
+  setHint("Point your index finger to write");
+}
+const d = (a, b) => Math.hypot(a.x - b.x, a.y - b.y);
+function isPointing(l) {
+  // index straight, middle finger curled
+  return d(l[0], l[8]) > d(l[0], l[6]) * 1.15 && d(l[0], l[12]) < d(l[0], l[10]) * 1.1;
+}
+
+let lastVideoTime = -1, cursor = null;
+function track() {
+  cursor = null;
+  if (!hands || video.currentTime === lastVideoTime) return;
+  lastVideoTime = video.currentTime;
+  const res = hands.detectForVideo(video, performance.now());
+  const l = res.landmarks && res.landmarks[0];
+  if (!l) { if (!touchDown) last = null; smooth = null; return; }
+  const f = fit();
+  let x = f.dx + l[8].x * f.dw, y = f.dy + l[8].y * f.dh;
+  if (facing === "user") x = W - x;
+  smooth = smooth ? { x: smooth.x + (x - smooth.x) * 0.5, y: smooth.y + (y - smooth.y) * 0.5 } : { x, y };
+  const pointing = isPointing(l);
+  cursor = { ...smooth, pointing };
+  if (pointing) wipe(smooth.x, smooth.y); else if (!touchDown) last = null;
+}
+
+/* ---------- Render loop ---------- */
+function frame() {
+  if (!running) return;
+  track();
+
+  // slowly fog back up, like real breath on glass
+  mctx.globalCompositeOperation = "source-over";
+  mctx.fillStyle = `rgba(0,0,0,${REFOG})`;
+  mctx.fillRect(0, 0, mask.width, mask.height);
+
+  // fog = blurred camera + white haze, only where the mask is
+  drawVideo(tctx, tiny.width, tiny.height);
+  fctx.globalCompositeOperation = "source-over";
+  fctx.imageSmoothingEnabled = true; fctx.imageSmoothingQuality = "high";
+  fctx.drawImage(tiny, 0, 0, W, H);
+  fctx.fillStyle = "rgba(225,232,238,0.55)";
+  fctx.fillRect(0, 0, W, H);
+  fctx.globalCompositeOperation = "destination-in";
+  fctx.drawImage(mask, 0, 0, W, H);
+
+  // final picture
+  drawVideo(ctx, W, H);
+  ctx.drawImage(fog, 0, 0);
+
+  // small fingertip marker (hidden while recording)
+  if (cursor && !recording) {
+    ctx.beginPath();
+    ctx.arc(cursor.x, cursor.y, (cursor.pointing ? 7 : 5) * DPR, 0, Math.PI * 2);
+    ctx.fillStyle = cursor.pointing ? "#F4A3BC" : "rgba(255,255,255,.7)";
+    ctx.fill();
+  }
+  requestAnimationFrame(frame);
+}
+
+/* ---------- Touch drawing (works too) ---------- */
+stage.addEventListener("pointerdown", e => { touchDown = true; last = null; wipe(e.clientX * DPR, e.clientY * DPR); });
+stage.addEventListener("pointermove", e => { if (touchDown) wipe(e.clientX * DPR, e.clientY * DPR); });
+addEventListener("pointerup", () => { touchDown = false; last = null; });
+
+/* ---------- Start / stop ---------- */
+function setHint(t) { $("hintText").textContent = t; }
+$("startBtn").onclick = () => {
+  $("intro").style.display = "none";
+  stage.style.display = "block"; $("controls").style.display = "flex"; $("hint").style.display = "block";
+  resize(); running = true; requestAnimationFrame(frame);
+  if (!hands) loadHands().catch(() => setHint("Hand tracking didn't load — draw with your finger on the screen"));
+};
+$("homeBtn").onclick = () => {
+  if (recording) stopRec();
+  running = false;
+  stage.style.display = "none"; $("controls").style.display = "none"; $("hint").style.display = "none";
+  $("intro").style.display = "flex";
+};
+$("clearBtn").onclick = refog;
+$("flipBtn").onclick = async () => { facing = facing === "user" ? "environment" : "user"; await startCamera(); };
+
+/* ---------- Photo ---------- */
+let pending = null; // { blob, name }
+$("shutter").onclick = () => {
+  const fl = $("flash"); fl.style.opacity = .8; setTimeout(() => fl.style.opacity = 0, 120);
+  stage.toBlob(b => showPreview(b, `fog-${stamp()}.png`, "img"), "image/png");
+};
+
+/* ---------- Video ---------- */
+let recorder = null, chunks = [], recording = false, t0 = 0, tick = null;
+function pickType() {
+  const types = ["video/mp4;codecs=avc1", "video/mp4", "video/webm;codecs=vp9", "video/webm"];
+  return types.find(t => window.MediaRecorder && MediaRecorder.isTypeSupported(t)) || "";
+}
+function startRec() {
+  const type = pickType();
+  recorder = new MediaRecorder(stage.captureStream(30), type ? { mimeType: type } : undefined);
+  chunks = [];
+  recorder.ondataavailable = e => e.data.size && chunks.push(e.data);
+  recorder.onstop = () => {
+    const mime = recorder.mimeType || type || "video/webm";
+    const ext = mime.includes("mp4") ? "mp4" : "webm";
+    showPreview(new Blob(chunks, { type: mime }), `fog-${stamp()}.${ext}`, "video");
+  };
+  recorder.start(250);
+  recording = true; $("recBtn").classList.add("on"); $("recBtn").setAttribute("aria-label", "Stop recording");
+  t0 = Date.now();
+  tick = setInterval(() => { const s = Math.floor((Date.now() - t0) / 1000); $("timer").textContent = ` ● ${Math.floor(s / 60)}:${String(s % 60).padStart(2, "0")}`; }, 250);
+}
+function stopRec() {
+  recording = false; clearInterval(tick); $("timer").textContent = "";
+  $("recBtn").classList.remove("on"); $("recBtn").setAttribute("aria-label", "Record video");
+  recorder && recorder.state !== "inactive" && recorder.stop();
+}
+$("recBtn").onclick = () => recording ? stopRec() : startRec();
+
+/* ---------- Preview + save ---------- */
+function showPreview(blob, name, kind) {
+  pending = { blob, name };
+  const url = URL.createObjectURL(blob);
+  const el = document.createElement(kind);
+  el.className = "media"; el.src = url;
+  if (kind === "video") { el.controls = true; el.autoplay = true; el.loop = true; el.playsInline = true; el.muted = true; }
+  $("mediaBox").replaceChildren(el);
+  $("sheet").style.display = "flex";
+}
+$("closeBtn").onclick = () => { $("sheet").style.display = "none"; $("mediaBox").replaceChildren(); pending = null; };
+$("saveBtn").onclick = async () => {
+  if (!pending) return;
+  const file = new File([pending.blob], pending.name, { type: pending.blob.type });
+  // On phones, the share sheet has "Save Image" / "Save Video" to the camera roll
+  if (navigator.canShare && navigator.canShare({ files: [file] }) && /Android|iPhone|iPad/i.test(navigator.userAgent)) {
+    try { await navigator.share({ files: [file] }); return; } catch (e) { if (e.name === "AbortError") return; }
+  }
+  const a = document.createElement("a");
+  a.href = URL.createObjectURL(pending.blob); a.download = pending.name;
+  document.body.appendChild(a); a.click(); a.remove();
+};
+const stamp = () => new Date().toISOString().slice(0, 19).replace(/[:T]/g, "-");
+</script>
+</body>
+</html>
