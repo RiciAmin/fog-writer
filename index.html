@@ -53,11 +53,23 @@
 
   /* Status hint */
   #hint {
-    position: fixed; top: calc(16px + env(safe-area-inset-top)); left: 50%; transform: translateX(-50%);
+    position: fixed; bottom: calc(118px + env(safe-area-inset-bottom)); left: 50%; transform: translateX(-50%);
     background: rgba(0,0,0,.45); backdrop-filter: blur(8px); -webkit-backdrop-filter: blur(8px);
     padding: 10px 18px; border-radius: 999px; font-size: .9rem; white-space: nowrap; display: none;
   }
   #timer { color: var(--rec); font-weight: 600; margin-left: 6px; }
+
+  /* Writing size bar (top right) */
+  #sizeCtl {
+    position: fixed; top: calc(16px + env(safe-area-inset-top)); right: 16px; display: none;
+    align-items: center; gap: 10px; padding: 10px 14px; border-radius: 999px;
+    background: rgba(0,0,0,.4); backdrop-filter: blur(10px); -webkit-backdrop-filter: blur(10px);
+    border: 1px solid var(--glass-edge);
+  }
+  #sizeCtl .s { width: 6px; height: 6px; border-radius: 50%; background: #fff; }
+  #sizeCtl .l { width: 16px; height: 16px; border-radius: 50%; background: #fff; }
+  #size { width: 120px; accent-color: var(--blossom); cursor: pointer; }
+  #size:focus-visible { outline: 3px solid #fff; outline-offset: 4px; }
 
   /* Controls */
   #controls {
@@ -104,6 +116,12 @@
   <div class="err" id="camErr"></div>
 </section>
 
+<div id="sizeCtl">
+  <span class="s" aria-hidden="true"></span>
+  <input type="range" id="size" min="10" max="80" value="26" aria-label="Writing size">
+  <span class="l" aria-hidden="true"></span>
+</div>
+
 <div id="hint"><span id="hintText">Loading hand tracking…</span><span id="timer"></span></div>
 
 <nav id="controls">
@@ -139,15 +157,31 @@ const video = $("cam"), stage = $("stage"), ctx = stage.getContext("2d");
 // Off-screen layers
 const mask = document.createElement("canvas");   // where the fog is (low-res = soft edges)
 const mctx = mask.getContext("2d");
-const tiny = document.createElement("canvas");   // tiny copy of the camera = cheap blur
+const tiny = document.createElement("canvas");   // very small copy of the camera
 const tctx = tiny.getContext("2d");
+const soft = document.createElement("canvas");   // medium copy, smoothed = soft blur
+const sctx = soft.getContext("2d");
 const fog = document.createElement("canvas");    // the finished fog layer
 const fctx = fog.getContext("2d");
+const grain = document.createElement("canvas");  // fine condensation texture
+const CAN_FILTER = (() => { const c = document.createElement("canvas").getContext("2d"); if (typeof c.filter !== "string") return false; c.filter = "blur(2px)"; return c.filter === "blur(2px)"; })();
 
 let facing = "user", stream = null, running = false, hands = null;
 let W = 0, H = 0, DPR = Math.min(window.devicePixelRatio || 1, 2);
 let last = null, smooth = null, touchDown = false;
-const MASK_SCALE = 0.25, BRUSH = 26, REFOG = 0.0025;
+let BRUSH = 26, sizePreviewUntil = 0;
+const MASK_SCALE = 0.25, REFOG = 0.0025;
+
+// Build the condensation texture once: soft specks that make the fog feel like real misted glass
+(function makeGrain() {
+  grain.width = grain.height = 256;
+  const g = grain.getContext("2d");
+  for (let i = 0; i < 900; i++) {
+    const r = Math.random() * 1.6 + 0.3;
+    g.fillStyle = `rgba(255,255,255,${Math.random() * 0.35 + 0.05})`;
+    g.beginPath(); g.arc(Math.random() * 256, Math.random() * 256, r, 0, Math.PI * 2); g.fill();
+  }
+})();
 
 /* ---------- Camera ---------- */
 async function startCamera() {
@@ -173,6 +207,7 @@ function resize() {
   stage.width = fog.width = W; stage.height = fog.height = H;
   mask.width = Math.round(W * MASK_SCALE); mask.height = Math.round(H * MASK_SCALE);
   tiny.width = Math.max(32, Math.round(W / 24)); tiny.height = Math.max(32, Math.round(H / 24));
+  soft.width = Math.max(64, Math.round(W / 6)); soft.height = Math.max(64, Math.round(H / 6));
   refog();
 }
 function refog() { mctx.globalCompositeOperation = "source-over"; mctx.fillStyle = "#000"; mctx.fillRect(0, 0, mask.width, mask.height); }
@@ -211,52 +246,151 @@ async function loadHands() {
   const vision = await FilesetResolver.forVisionTasks("https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.14/wasm");
   const opts = d => ({
     baseOptions: { modelAssetPath: "https://storage.googleapis.com/mediapipe-models/hand_landmarker/hand_landmarker/float16/1/hand_landmarker.task", delegate: d },
-    runningMode: "VIDEO", numHands: 1
+    runningMode: "VIDEO", numHands: 1,
+    // lower thresholds = keeps hold of your hand instead of dropping it
+    minHandDetectionConfidence: 0.4, minHandPresenceConfidence: 0.4, minTrackingConfidence: 0.4
   });
   try { hands = await HandLandmarker.createFromOptions(vision, opts("GPU")); }
   catch { hands = await HandLandmarker.createFromOptions(vision, opts("CPU")); }
-  setHint("Point your index finger to write");
+   setHint("Point to write. Blow, say 'blow' or wave to fog it up.");
 }
 const d = (a, b) => Math.hypot(a.x - b.x, a.y - b.y);
 function isPointing(l) {
-  // index straight, middle finger curled
-  return d(l[0], l[8]) > d(l[0], l[6]) * 1.15 && d(l[0], l[12]) < d(l[0], l[10]) * 1.1;
+  // index straight, middle finger folded (a little more forgiving than before)
+  return d(l[0], l[8]) > d(l[0], l[6]) * 1.05 && d(l[0], l[12]) < d(l[0], l[10]) * 1.2;
 }
 
-let lastVideoTime = -1, cursor = null;
+// "Sticky" writing: it takes 2 frames of pointing to start and 5 frames of not pointing to stop,
+// and a hand that vanishes for a moment keeps its stroke going instead of cutting out.
+let lastVideoTime = -1, cursor = null, lastCursor = null;
+let writing = false, onCount = 0, offCount = 0, lostAt = 0;
 function track() {
-  cursor = null;
   if (!hands || video.currentTime === lastVideoTime) return;
   lastVideoTime = video.currentTime;
   const res = hands.detectForVideo(video, performance.now());
   const l = res.landmarks && res.landmarks[0];
-  if (!l) { if (!touchDown) last = null; smooth = null; return; }
+  if (!l) {
+    if (!lostAt) lostAt = performance.now();
+    if (performance.now() - lostAt > 400) {            // really gone
+      writing = false; onCount = offCount = 0; smooth = null; cursor = null;
+      if (!touchDown) last = null;
+    }
+    return;
+  }
+  lostAt = 0;
+  checkWave(l);
   const f = fit();
   let x = f.dx + l[8].x * f.dw, y = f.dy + l[8].y * f.dh;
   if (facing === "user") x = W - x;
-  smooth = smooth ? { x: smooth.x + (x - smooth.x) * 0.5, y: smooth.y + (y - smooth.y) * 0.5 } : { x, y };
-  const pointing = isPointing(l);
-  cursor = { ...smooth, pointing };
-  if (pointing) wipe(smooth.x, smooth.y); else if (!touchDown) last = null;
+  // follow faster when moving fast, steadier when moving slowly
+ const k = smooth ? Math.min(0.55, 0.2 + Math.hypot(x - smooth.x, y - smooth.y) / (250 * DPR)) : 1;
+  smooth = smooth ? { x: smooth.x + (x - smooth.x) * k, y: smooth.y + (y - smooth.y) * k } : { x, y };
+
+  if (isPointing(l)) { onCount++; offCount = 0; if (onCount >=2)
+   writing = true; }
+  else { offCount++; onCount = 0; if (offCount >= 12) { writing = false; if (!touchDown) last = null; } }
+
+  cursor = { ...smooth, pointing: writing };
+  if (writing) wipe(smooth.x, smooth.y);
+}
+
+/* ---------- Blow to fog up (microphone) ---------- */
+let analyser = null, micBuf = null, blowFrames = 0;
+async function startMic() {
+  try {
+    const s = await navigator.mediaDevices.getUserMedia({ audio: { echoCancellation: false, noiseSuppression: false, autoGainControl: false } });
+    const ac = new (window.AudioContext || window.webkitAudioContext)();
+    if (ac.state === "suspended") await ac.resume();
+    analyser = ac.createAnalyser();
+    analyser.fftSize = 1024;
+    ac.createMediaStreamSource(s).connect(analyser);
+    micBuf = new Float32Array(analyser.fftSize);
+  } catch { /* no mic allowed: blowing just won't do anything */ }
+}
+/*If it's ever too sensitive, 0.035 is the number to raise a little, for example to 0.05 */
+function checkBlow() {
+  if (!analyser) return;
+  analyser.getFloatTimeDomainData(micBuf);
+  let sum = 0;
+  for (let i = 0; i < micBuf.length; i++) sum += micBuf[i] * micBuf[i];
+  const level = Math.sqrt(sum / micBuf.length);
+  blowFrames = level > 0.035 ? blowFrames + 1 : 0;
+  if (blowFrames > 3) {                                 // a steady blow, not a quick tap or click
+    mctx.globalCompositeOperation = "source-over";
+    mctx.fillStyle = `rgba(0,0,0,${Math.min(0.09, level * 0.8)})`;
+    mctx.fillRect(0, 0, mask.width, mask.height);
+  }
+}
+
+/* ---------- Wave your open hand to fog up ---------- */
+let lastPalmX = null, waveEnergy = 0, fogInUntil = 0;
+function isOpenHand(l) {
+  return [[8, 6], [12, 10], [16, 14], [20, 18]].every(([t, p]) => d(l[0], l[t]) > d(l[0], l[p]) * 1.1);
+}
+function checkWave(l) {
+  const x = l[9].x, speed = lastPalmX === null ? 0 : Math.abs(x - lastPalmX);
+  if (isOpenHand(l) && speed < 0.3) {
+    waveEnergy = waveEnergy * 0.8 + speed;
+    if (waveEnergy > 0.12) {
+      mctx.globalCompositeOperation = "source-over";
+      mctx.fillStyle = `rgba(0,0,0,${Math.min(0.12, waveEnergy * 0.3)})`;
+      mctx.fillRect(0, 0, mask.width, mask.height);
+    }
+  } else waveEnergy *= 0.8;
+  lastPalmX = x;
+}
+/* ---------- Say "blow" or "fog" to fog up ---------- */
+let voiceOn = false, voiceFogUntil = 0;
+function startVoice() {
+  const SR = window.SpeechRecognition || window.webkitSpeechRecognition;
+  if (!SR || voiceOn) return;
+  voiceOn = true;
+  const rec = new SR();
+  rec.continuous = true; rec.interimResults = true; rec.lang = "en-GB";
+  rec.onresult = e => {
+    for (let i = e.resultIndex; i < e.results.length; i++) {
+      if (/\b(blow|fog|foggy|mist)\b/i.test(e.results[i][0].transcript)) voiceFogUntil = performance.now() + 1200;
+    }
+  };
+  rec.onend = () => { if (running) { try { rec.start(); } catch {} } else voiceOn = false; };
+  try { rec.start(); } catch { voiceOn = false; }
 }
 
 /* ---------- Render loop ---------- */
 function frame() {
   if (!running) return;
   track();
+  checkBlow();
+    if (performance.now() < Math.max(fogInUntil, voiceFogUntil)) { mctx.globalCompositeOperation = "source-over"; mctx.fillStyle = "rgba(0,0,0,0.05)"; mctx.fillRect(0, 0, mask.width, mask.height); }
 
   // slowly fog back up, like real breath on glass
   mctx.globalCompositeOperation = "source-over";
   mctx.fillStyle = `rgba(0,0,0,${REFOG})`;
   mctx.fillRect(0, 0, mask.width, mask.height);
 
-  // fog = blurred camera + white haze, only where the mask is
-  drawVideo(tctx, tiny.width, tiny.height);
+  // soft blurred camera (no blocky pixels)
+  sctx.imageSmoothingEnabled = true; sctx.imageSmoothingQuality = "high";
+  if (CAN_FILTER) {
+    sctx.filter = "blur(7px)";
+    drawVideo(sctx, soft.width, soft.height);
+    sctx.filter = "none";
+  } else {
+    // Safari fallback: shrink then grow in two steps, which smooths out the blocks
+    tctx.imageSmoothingEnabled = true; tctx.imageSmoothingQuality = "high";
+    drawVideo(tctx, tiny.width, tiny.height);
+    sctx.drawImage(tiny, 0, 0, soft.width, soft.height);
+  }
+
+  // fog = soft camera + misty white + fine condensation, only where the mask is
   fctx.globalCompositeOperation = "source-over";
   fctx.imageSmoothingEnabled = true; fctx.imageSmoothingQuality = "high";
-  fctx.drawImage(tiny, 0, 0, W, H);
-  fctx.fillStyle = "rgba(225,232,238,0.55)";
+  fctx.drawImage(soft, 0, 0, W, H);
+  const haze = fctx.createLinearGradient(0, 0, 0, H);
+  haze.addColorStop(0, "rgba(232,238,243,0.62)");
+  haze.addColorStop(1, "rgba(214,222,230,0.50)");
+  fctx.fillStyle = haze;
   fctx.fillRect(0, 0, W, H);
+ 
   fctx.globalCompositeOperation = "destination-in";
   fctx.drawImage(mask, 0, 0, W, H);
 
@@ -271,6 +405,13 @@ function frame() {
     ctx.fillStyle = cursor.pointing ? "#F4A3BC" : "rgba(255,255,255,.7)";
     ctx.fill();
   }
+
+  // while the size bar is being moved, show how big the writing will be
+  if (performance.now() < sizePreviewUntil && !recording) {
+    ctx.beginPath();
+    ctx.arc(W / 2, H / 2, (BRUSH * DPR) / 2, 0, Math.PI * 2);
+    ctx.lineWidth = 2 * DPR; ctx.strokeStyle = "#F4A3BC"; ctx.stroke();
+  }
   requestAnimationFrame(frame);
 }
 
@@ -284,13 +425,18 @@ function setHint(t) { $("hintText").textContent = t; }
 $("startBtn").onclick = () => {
   $("intro").style.display = "none";
   stage.style.display = "block"; $("controls").style.display = "flex"; $("hint").style.display = "block";
-  resize(); running = true; requestAnimationFrame(frame);
-  if (!hands) loadHands().catch(() => setHint("Hand tracking didn't load — draw with your finger on the screen"));
+  $("sizeCtl").style.display = "flex";
+  resize(); mctx.clearRect(0, 0, mask.width, mask.height); fogInUntil = performance.now() + 1500;
+  running = true; requestAnimationFrame(frame);
+  if (!analyser) startMic();  startVoice();
+  if (!hands) loadHands().catch(() => setHint("Hand tracking didn't load. Draw with your finger on the screen."));
 };
+$("size").addEventListener("input", e => { BRUSH = +e.target.value; sizePreviewUntil = performance.now() + 900; });
 $("homeBtn").onclick = () => {
   if (recording) stopRec();
   running = false;
   stage.style.display = "none"; $("controls").style.display = "none"; $("hint").style.display = "none";
+  $("sizeCtl").style.display = "none";
   $("intro").style.display = "flex";
 };
 $("clearBtn").onclick = refog;
